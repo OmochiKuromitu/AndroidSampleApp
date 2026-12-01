@@ -1,9 +1,12 @@
 # v から始まるタグを push したら、GitHub の自動生成機能でリリースノートを作り、Release を作成する。
 # ノートの中身は、前のタグからこのタグまでにマージされた Pull Request の一覧。
+# 同じ一覧を Slack にも送る（GitHub を見られない人向け。コピーして使えるようにコードブロックで囲む）。
 #
 # 使い方:
 #   git tag v1.0.0
 #   git push origin v1.0.0
+#
+# Slack の送り先は tester-build と同じ Secrets の SLACK_WEBHOOK_URL。未設定なら Slack には送らない。
 name: release-notes
 
 on:
@@ -25,3 +28,42 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
+
+      - name: Slack にリリースノートを送る
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          WEBHOOK: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: |
+          if [ -z "$WEBHOOK" ]; then
+            echo "::notice::Secrets の SLACK_WEBHOOK_URL が未設定なので、Slack には送りません"
+            exit 0
+          fi
+          body="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)"
+
+          # 自動生成の本文から「What's Changed」の箇条書きだけを取り出す（New Contributors と Full Changelog は使わない）。
+          # 各行は「* <タイトル> by @<作成者> in https://github.com/.../pull/<番号>」の形なので、
+          # 「- <タイトル> (#<番号>)」にする。GitHub のリンクは GitHub を見られない人には開けないので落とす。
+          # 形が違う行は、先頭の「* 」だけを「- 」に替えてそのまま残す。
+          list="$(printf '%s\n' "$body" \
+            | sed -n '/^## What.s Changed/,/^## /p' \
+            | sed -n -e 's/^\* \(.*\) by @.* in https:\/\/[^ ]*\/pull\/\([0-9][0-9]*\)$/- \1 (#\2)/p' -e 't' -e 's/^\* /- /p')"
+
+          if [ -z "$list" ]; then
+            text="リリースノート ${TAG}
+          この間にマージされた Pull Request はありません"
+            text="$(sed 's/^ *//' <<< "$text")"
+          else
+            count="$(grep -c . <<< "$list")"
+            # Slack の 1 メッセージの上限（40,000 文字）を超えないように切る。
+            if [ "${#list}" -gt 30000 ]; then
+              list="${list:0:30000}"$'\n'"…（長すぎるため、ここから先を省略しました）"
+            fi
+            # Slack では & < > を文字参照にしないと、表示が崩れたり欠けたりする。
+            list="$(sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' <<< "$list")"
+            fence='```'
+            text="$(printf 'リリースノート %s（Pull Request %s 件）\n%s\n%s\n%s' "$TAG" "$count" "$fence" "$list" "$fence")"
+          fi
+
+          curl -fsS -X POST -H 'Content-Type: application/json' \
+            --data "$(jq -nc --arg text "$text" '{text: $text}')" "$WEBHOOK"
