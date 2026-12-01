@@ -1,0 +1,28 @@
+# v から始まるタグを push したら、GitHub の自動生成機能でリリースノートを作り、Release を作成する。
+# ノートの中身は、前のタグからこのタグまでにマージされた Pull Request の一覧。
+# 見出しの分け方（ラベルと見出しの対応）は .github/release.yml で決めている。
+#
+# 使い方:
+#   git tag v1.0.0
+#   git push origin v1.0.0
+name: release-notes
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  # Release を作るのに要る。
+  contents: write
+
+jobs:
+  release:
+    name: Release を作る
+    runs-on: ubuntu-latest
+    steps:
+      # 前のタグを探して差分を取るのは GitHub 側で行うので、checkout は要らない。
+      - name: リリースノートを自動生成して Release を作成する
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes
