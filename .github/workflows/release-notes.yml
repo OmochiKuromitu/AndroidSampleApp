@@ -1,6 +1,6 @@
 # v から始まるタグを push したら、GitHub の自動生成機能でリリースノートを作り、Release を作成する。
 # ノートの中身は、前のタグからこのタグまでにマージされた Pull Request の一覧。
-# 同じ一覧を Slack にも送る（GitHub を見られない人向け。コピーして使えるようにコードブロックで囲む）。
+# 同じ一覧を Slack にも送る（GitHub を見られない人向け。コピーして使えるようにコードブロックにする）。
 #
 # 使い方:
 #   git tag v1.0.0
@@ -49,21 +49,48 @@ jobs:
             | sed -n '/^## What.s Changed/,/^## /p' \
             | sed -n -e 's/^\* \(.*\) by @.* in https:\/\/[^ ]*\/pull\/\([0-9][0-9]*\)$/- \1 (#\2)/p' -e 't' -e 's/^\* /- /p')"
 
+          post() {
+            curl -sS -o "$RUNNER_TEMP/slack-response.txt" -w '%{http_code}' -X POST \
+              -H 'Content-Type: application/json' --data "$1" "$WEBHOOK"
+          }
+
           if [ -z "$list" ]; then
-            text="リリースノート ${TAG}
-          この間にマージされた Pull Request はありません"
-            text="$(sed 's/^ *//' <<< "$text")"
+            payload="$(jq -nc --arg text "リリースノート ${TAG}"$'\n'"この間にマージされた Pull Request はありません" '{text: $text}')"
+            code="$(post "$payload")"
           else
             count="$(grep -c . <<< "$list")"
+            title="リリースノート ${TAG}（Pull Request ${count} 件）"
             # Slack の 1 メッセージの上限（40,000 文字）を超えないように切る。
             if [ "${#list}" -gt 30000 ]; then
               list="${list:0:30000}"$'\n'"…（長すぎるため、ここから先を省略しました）"
             fi
-            # Slack では & < > を文字参照にしないと、表示が崩れたり欠けたりする。
-            list="$(sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' <<< "$list")"
-            fence='```'
-            text="$(printf 'リリースノート %s（Pull Request %s 件）\n%s\n%s\n%s' "$TAG" "$count" "$fence" "$list" "$fence")"
+
+            # 一覧は Block Kit の rich_text_preformatted（コードブロック）で送る。
+            # text の中に ``` を書く方法は、環境によってコードブロックにならず平文で出たので使わない。
+            # text は通知（プッシュ通知やチャンネル一覧のプレビュー）に出る文言。
+            payload="$(jq -nc --arg title "$title" --arg list "$list" '{
+              text: $title,
+              blocks: [{
+                type: "rich_text",
+                elements: [
+                  {type: "rich_text_section", elements: [{type: "text", text: $title, style: {bold: true}}]},
+                  {type: "rich_text_preformatted", elements: [{type: "text", text: $list}]}
+                ]
+              }]
+            }')"
+            code="$(post "$payload")"
+
+            # ブロックが受け付けられなかったとき（長すぎるなど）は、一覧を平文の本文にして送り直す。
+            if [ "$code" != "200" ]; then
+              echo "::warning::ブロックでの送信が失敗しました（HTTP $code: $(cat "$RUNNER_TEMP/slack-response.txt")）。平文で送り直します"
+              # 平文では & < > を文字参照にしないと、表示が崩れたり欠けたりする。
+              escaped="$(sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' <<< "$list")"
+              payload="$(jq -nc --arg text "${title}"$'\n'"${escaped}" '{text: $text}')"
+              code="$(post "$payload")"
+            fi
           fi
 
-          curl -fsS -X POST -H 'Content-Type: application/json' \
-            --data "$(jq -nc --arg text "$text" '{text: $text}')" "$WEBHOOK"
+          if [ "$code" != "200" ]; then
+            echo "::error::Slack への送信に失敗しました（HTTP $code: $(cat "$RUNNER_TEMP/slack-response.txt")）"
+            exit 1
+          fi
